@@ -11,6 +11,7 @@ use eframe::egui;
 use sysinfo::{Disks, Networks, Pid, System};
 
 const HISTORY_LIMIT: usize = 60;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug)]
 struct ProcessInfo {
@@ -41,13 +42,15 @@ struct Snapshot {
     processes: Vec<ProcessInfo>,
     metrics: Metrics,
     total_memory: u64,
-    services: Vec<InfoRow>,
-    startup_apps: Vec<InfoRow>,
 }
 
 #[derive(Debug)]
 enum WorkerMessage {
     Snapshot(Snapshot),
+    Lists {
+        services: Vec<InfoRow>,
+        startup_apps: Vec<InfoRow>,
+    },
     Notice(String),
 }
 
@@ -68,6 +71,8 @@ struct TaskManagerApp {
     page: Page,
     search: String,
     snapshot: Snapshot,
+    services: Vec<InfoRow>,
+    startup_apps: Vec<InfoRow>,
     history: VecDeque<Metrics>,
     receiver: Receiver<WorkerMessage>,
     commands: Sender<WorkerCommand>,
@@ -78,15 +83,28 @@ impl Default for TaskManagerApp {
     fn default() -> Self {
         let (message_sender, receiver) = mpsc::channel();
         let (commands, command_receiver) = mpsc::channel();
+        let list_sender = message_sender.clone();
         thread::Builder::new()
             .name("system-monitor".to_owned())
             .spawn(move || collect_system(message_sender, command_receiver))
             .expect("failed to start system-monitor thread");
+        thread::Builder::new()
+            .name("windows-lists".to_owned())
+            .spawn(move || {
+                let (services, startup_apps) = collect_windows_lists();
+                let _ = list_sender.send(WorkerMessage::Lists {
+                    services,
+                    startup_apps,
+                });
+            })
+            .expect("failed to start Windows lists thread");
 
         Self {
             page: Page::Overview,
             search: String::new(),
             snapshot: Snapshot::default(),
+            services: vec![loading_row()],
+            startup_apps: vec![loading_row()],
             history: VecDeque::with_capacity(HISTORY_LIMIT),
             receiver,
             commands,
@@ -106,27 +124,56 @@ impl eframe::App for TaskManagerApp {
                     }
                     self.snapshot = snapshot;
                 }
+                WorkerMessage::Lists {
+                    services,
+                    startup_apps,
+                } => {
+                    self.services = services;
+                    self.startup_apps = startup_apps;
+                }
                 WorkerMessage::Notice(notice) => self.notice = Some(notice),
             }
         }
 
         egui::TopBottomPanel::top("header").show(context, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Rust Task Manager");
+                ui.heading(page_title(self.page));
                 ui.separator();
-                for (page, label) in [
-                    (Page::Overview, "Overview"),
-                    (Page::Processes, "Processes"),
-                    (Page::Services, "Services"),
-                    (Page::Startup, "Startup apps"),
-                ] {
-                    ui.selectable_value(&mut self.page, page, label);
-                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search processes, PID...")
+                        .desired_width(300.0),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("{} processes", self.snapshot.processes.len()));
                 });
             });
         });
+
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .default_width(170.0)
+            .show(context, |ui| {
+                ui.heading("Task Manager");
+                ui.add_space(12.0);
+                for (page, label) in [
+                    (Page::Overview, "Performance"),
+                    (Page::Processes, "Processes"),
+                    (Page::Services, "Services"),
+                    (Page::Startup, "Startup apps"),
+                ] {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::SelectableLabel::new(self.page == page, label),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.page = page;
+                    }
+                }
+            });
 
         egui::TopBottomPanel::bottom("status").show(context, |ui| {
             ui.horizontal(|ui| {
@@ -144,23 +191,19 @@ impl eframe::App for TaskManagerApp {
         egui::CentralPanel::default().show(context, |ui| match self.page {
             Page::Overview => self.show_overview(ui),
             Page::Processes => self.show_processes(ui),
-            Page::Services => self.show_rows(
-                ui,
-                "Services",
-                &self.snapshot.services,
-                "Display name",
-                "Status",
-            ),
+            Page::Services => {
+                self.show_rows(ui, "Services", &self.services, "Display name", "Status")
+            }
             Page::Startup => self.show_rows(
                 ui,
                 "Startup apps",
-                &self.snapshot.startup_apps,
+                &self.startup_apps,
                 "Location",
                 "Command",
             ),
         });
 
-        context.request_repaint_after(Duration::from_millis(250));
+        context.request_repaint_after(Duration::from_millis(50));
     }
 }
 
@@ -244,13 +287,6 @@ impl TaskManagerApp {
     fn show_processes(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Processes");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search processes")
-                        .desired_width(220.0),
-                );
-            });
         });
         ui.add_space(8.0);
 
@@ -438,25 +474,24 @@ fn format_rate(bytes_per_second: f64) -> String {
 }
 
 fn collect_system(sender: Sender<WorkerMessage>, commands: Receiver<WorkerCommand>) {
-    let mut system = System::new_all();
+    let mut system = System::new();
+    system.refresh_cpu();
+    system.refresh_memory();
+    system.refresh_processes();
     let mut disks = Disks::new_with_refreshed_list();
     let mut networks = Networks::new_with_refreshed_list();
-    let (services, startup_apps) = collect_windows_lists();
     let mut previous_network_bytes = network_total(&networks);
     let mut previous_sample = std::time::Instant::now();
+    let mut previous_disk_refresh = std::time::Instant::now();
 
     loop {
-        match commands.recv_timeout(Duration::from_secs(1)) {
-            Ok(command) => handle_command(command, &system, &sender),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        if previous_disk_refresh.elapsed() >= Duration::from_secs(5) {
+            disks.refresh();
+            previous_disk_refresh = std::time::Instant::now();
         }
-        while let Ok(command) = commands.try_recv() {
-            handle_command(command, &system, &sender);
-        }
-
-        system.refresh_all();
-        disks.refresh();
+        system.refresh_cpu();
+        system.refresh_memory();
+        system.refresh_processes();
         networks.refresh();
 
         let current_network_bytes = network_total(&networks);
@@ -509,11 +544,18 @@ fn collect_system(sender: Sender<WorkerMessage>, commands: Receiver<WorkerComman
                 network_bytes_per_second,
             },
             total_memory,
-            services: services.clone(),
-            startup_apps: startup_apps.clone(),
         };
         if sender.send(WorkerMessage::Snapshot(snapshot)).is_err() {
             break;
+        }
+
+        match commands.recv_timeout(REFRESH_INTERVAL) {
+            Ok(command) => handle_command(command, &system, &sender),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(command) = commands.try_recv() {
+            handle_command(command, &system, &sender);
         }
     }
 }
@@ -540,6 +582,22 @@ fn network_total(networks: &Networks) -> u64 {
                 .saturating_add(network.total_transmitted())
         })
         .sum()
+}
+
+fn loading_row() -> InfoRow {
+    InfoRow {
+        name: "Loading...".to_owned(),
+        ..InfoRow::default()
+    }
+}
+
+fn page_title(page: Page) -> &'static str {
+    match page {
+        Page::Overview => "Performance",
+        Page::Processes => "Processes",
+        Page::Services => "Services",
+        Page::Startup => "Startup apps",
+    }
 }
 
 #[cfg(windows)]
@@ -614,6 +672,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rust Task Manager",
         options,
-        Box::new(|_creation_context| Box::<TaskManagerApp>::default()),
+        Box::new(|creation_context| {
+            creation_context.egui_ctx.set_visuals(egui::Visuals::dark());
+            Box::<TaskManagerApp>::default()
+        }),
     )
 }

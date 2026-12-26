@@ -1,6 +1,6 @@
 # Rust Task Manager
 
-A lightweight Windows desktop task manager built with Rust, `eframe` 0.27, and `sysinfo` 0.30. System data is collected on a background thread so the interface stays responsive.
+A lightweight Windows desktop task manager built with Rust, `eframe` 0.27, and `sysinfo` 0.30. It uses a dark, Task Manager-inspired layout, shows the first system snapshot without waiting for the periodic refresh, and updates system data in the background every 200 ms. Windows services and startup apps load separately so those queries do not pause the live process and performance views.
 
 ## Build and run
 
@@ -18,4 +18,4 @@ The app includes searchable processes and End Task, CPU and memory graphs, disk-
 ## Notes
 
 - End Task terminates a selected process immediately; the current task-manager process cannot be ended from its own list.
-- Disk graph shows used disk capacity, not real-time disk I/O.
+- Disk activity is estimated from per-process I/O counters; the disk capacity summary is refreshed every five seconds.
