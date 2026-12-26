@@ -1,0 +1,9 @@
+[package]
+name = "rust-task-manager"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight Windows task manager built with Rust"
+
+[dependencies]
+eframe = "0.27"
+sysinfo = "0.30"
