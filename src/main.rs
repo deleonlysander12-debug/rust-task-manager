@@ -1,17 +1,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::Duration,
 };
 
 use eframe::egui;
-use sysinfo::{Disks, Networks, Pid, System};
+use sysinfo::{Disks, Networks, Pid, ProcessRefreshKind, System, UpdateKind};
 
-const HISTORY_LIMIT: usize = 60;
+const HISTORY_LIMIT: usize = 150;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+const PROCESS_REFRESH_INTERVAL: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Debug)]
 struct ProcessInfo {
@@ -19,6 +20,26 @@ struct ProcessInfo {
     name: String,
     cpu: f32,
     memory: u64,
+    status: String,
+    executable: String,
+}
+
+#[derive(Clone, Debug)]
+struct DiskInfo {
+    name: String,
+    mount_point: String,
+    file_system: String,
+    kind: String,
+    total_space: u64,
+    available_space: u64,
+    removable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct NetworkInfo {
+    name: String,
+    received_per_second: f64,
+    transmitted_per_second: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -28,28 +49,39 @@ struct InfoRow {
     status: String,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Metrics {
     cpu: f32,
+    cpu_cores: Vec<f32>,
     memory: f32,
-    disk: f32,
     disk_bytes_per_second: f64,
     network_bytes_per_second: f64,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
-    processes: Vec<ProcessInfo>,
     metrics: Metrics,
     total_memory: u64,
+    used_memory: u64,
+    available_memory: u64,
+    total_swap: u64,
+    used_swap: u64,
+    cpu_name: String,
+    cpu_frequency_mhz: u64,
+    logical_processors: usize,
+    disks: Vec<DiskInfo>,
+    networks: Vec<NetworkInfo>,
 }
 
 #[derive(Debug)]
 enum WorkerMessage {
     Snapshot(Snapshot),
+    Processes(Vec<ProcessInfo>),
     Lists {
         services: Vec<InfoRow>,
         startup_apps: Vec<InfoRow>,
+        gpu_names: Vec<String>,
+        physical_disks: Vec<InfoRow>,
     },
     Notice(String),
 }
@@ -61,18 +93,32 @@ enum WorkerCommand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
-    Overview,
+    Performance,
     Processes,
     Services,
     Startup,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Component {
+    Cpu,
+    Memory,
+    Disk(String),
+    Network(String),
+    Gpu(String),
+}
+
 struct TaskManagerApp {
     page: Page,
+    component: Component,
     search: String,
     snapshot: Snapshot,
+    processes: Vec<ProcessInfo>,
     services: Vec<InfoRow>,
     startup_apps: Vec<InfoRow>,
+    gpu_names: Vec<String>,
+    physical_disks: Vec<InfoRow>,
+    gpu_detection_complete: bool,
     history: VecDeque<Metrics>,
     receiver: Receiver<WorkerMessage>,
     commands: Sender<WorkerCommand>,
@@ -91,20 +137,27 @@ impl Default for TaskManagerApp {
         thread::Builder::new()
             .name("windows-lists".to_owned())
             .spawn(move || {
-                let (services, startup_apps) = collect_windows_lists();
+                let (services, startup_apps, gpu_names, physical_disks) = collect_windows_lists();
                 let _ = list_sender.send(WorkerMessage::Lists {
                     services,
                     startup_apps,
+                    gpu_names,
+                    physical_disks,
                 });
             })
             .expect("failed to start Windows lists thread");
 
         Self {
-            page: Page::Overview,
+            page: Page::Performance,
+            component: Component::Cpu,
             search: String::new(),
             snapshot: Snapshot::default(),
+            processes: Vec::new(),
             services: vec![loading_row()],
             startup_apps: vec![loading_row()],
+            gpu_names: Vec::new(),
+            physical_disks: Vec::new(),
+            gpu_detection_complete: false,
             history: VecDeque::with_capacity(HISTORY_LIMIT),
             receiver,
             commands,
@@ -118,18 +171,24 @@ impl eframe::App for TaskManagerApp {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
                 WorkerMessage::Snapshot(snapshot) => {
-                    self.history.push_back(snapshot.metrics);
+                    self.history.push_back(snapshot.metrics.clone());
                     if self.history.len() > HISTORY_LIMIT {
                         self.history.pop_front();
                     }
                     self.snapshot = snapshot;
                 }
+                WorkerMessage::Processes(processes) => self.processes = processes,
                 WorkerMessage::Lists {
                     services,
                     startup_apps,
+                    gpu_names,
+                    physical_disks,
                 } => {
                     self.services = services;
                     self.startup_apps = startup_apps;
+                    self.gpu_names = gpu_names;
+                    self.physical_disks = physical_disks;
+                    self.gpu_detection_complete = true;
                 }
                 WorkerMessage::Notice(notice) => self.notice = Some(notice),
             }
@@ -145,7 +204,7 @@ impl eframe::App for TaskManagerApp {
                         .desired_width(300.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("{} processes", self.snapshot.processes.len()));
+                    ui.label(format!("{} processes", self.processes.len()));
                 });
             });
         });
@@ -157,10 +216,10 @@ impl eframe::App for TaskManagerApp {
                 ui.heading("Task Manager");
                 ui.add_space(12.0);
                 for (page, label) in [
-                    (Page::Overview, "Performance"),
                     (Page::Processes, "Processes"),
-                    (Page::Services, "Services"),
+                    (Page::Performance, "Performance"),
                     (Page::Startup, "Startup apps"),
+                    (Page::Services, "Services"),
                 ] {
                     if ui
                         .add_sized(
@@ -171,6 +230,21 @@ impl eframe::App for TaskManagerApp {
                         .clicked()
                     {
                         self.page = page;
+                    }
+                }
+                ui.separator();
+                ui.label("Performance");
+                for (component, label) in self.component_choices() {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::SelectableLabel::new(self.component == component, label),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.component = component;
+                        self.page = Page::Performance;
                     }
                 }
             });
@@ -189,7 +263,7 @@ impl eframe::App for TaskManagerApp {
         });
 
         egui::CentralPanel::default().show(context, |ui| match self.page {
-            Page::Overview => self.show_overview(ui),
+            Page::Performance => self.show_performance(ui),
             Page::Processes => self.show_processes(ui),
             Page::Services => {
                 self.show_rows(ui, "Services", &self.services, "Display name", "Status")
@@ -208,80 +282,246 @@ impl eframe::App for TaskManagerApp {
 }
 
 impl TaskManagerApp {
-    fn show_overview(&self, ui: &mut egui::Ui) {
-        ui.heading("Performance");
-        ui.add_space(8.0);
-
-        let used_memory = (self.snapshot.total_memory as f64 * self.snapshot.metrics.memory as f64
-            / 100.0) as u64;
-        ui.horizontal(|ui| {
-            metric_card(ui, "CPU", format!("{:.1}%", self.snapshot.metrics.cpu));
-            metric_card(
-                ui,
-                "Memory",
+    fn component_choices(&self) -> Vec<(Component, String)> {
+        let mut choices = vec![
+            (
+                Component::Cpu,
                 format!(
-                    "{} / {}",
-                    format_bytes(used_memory),
-                    format_bytes(self.snapshot.total_memory)
+                    "CPU  {}",
+                    nonempty(&self.snapshot.cpu_name, "Detecting CPU")
                 ),
-            );
-            metric_card(
-                ui,
-                "Disk capacity used",
-                format!("{:.1}%", self.snapshot.metrics.disk),
-            );
-            metric_card(
-                ui,
-                "Network",
-                format_rate(self.snapshot.metrics.network_bytes_per_second),
-            );
-        });
-        ui.add_space(14.0);
+            ),
+            (Component::Memory, "Memory".to_owned()),
+        ];
+        choices.extend(self.snapshot.disks.iter().map(|disk| {
+            (
+                Component::Disk(disk.mount_point.clone()),
+                format!("Disk  {}", disk.mount_point),
+            )
+        }));
+        choices.extend(self.snapshot.networks.iter().map(|network| {
+            (
+                Component::Network(network.name.clone()),
+                format!("Network  {}", network.name),
+            )
+        }));
+        choices.extend(
+            self.gpu_names
+                .iter()
+                .map(|gpu| (Component::Gpu(gpu.clone()), format!("GPU  {gpu}"))),
+        );
+        if self.gpu_names.is_empty() {
+            choices.push((
+                Component::Gpu("GPU name unavailable".to_owned()),
+                format!(
+                    "GPU  {}",
+                    if self.gpu_detection_complete {
+                        "Name unavailable"
+                    } else {
+                        "Detecting device name"
+                    }
+                ),
+            ));
+        }
+        choices
+    }
 
-        egui::Grid::new("performance_graphs")
-            .num_columns(2)
-            .spacing([16.0, 14.0])
-            .show(ui, |ui| {
-                graph(ui, "CPU usage", &self.history, |m| m.cpu as f64, 100.0, "%");
+    fn snapshot_cpu_cores(&self) -> impl Iterator<Item = f32> + '_ {
+        self.history
+            .back()
+            .map(|metrics| metrics.cpu_cores.iter().copied())
+            .into_iter()
+            .flatten()
+    }
+
+    fn show_performance(&self, ui: &mut egui::Ui) {
+        let title = match &self.component {
+            Component::Cpu => "CPU",
+            Component::Memory => "Memory",
+            Component::Disk(name) => name,
+            Component::Network(name) => name,
+            Component::Gpu(name) => name,
+        };
+        ui.horizontal(|ui| {
+            ui.heading(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "{} logical processors",
+                    self.snapshot.logical_processors
+                ));
+            });
+        });
+        ui.separator();
+
+        match &self.component {
+            Component::Cpu => {
+                ui.label(nonempty(
+                    &self.snapshot.cpu_name,
+                    "CPU name is not available yet",
+                ));
+                ui.add_space(8.0);
                 graph(
                     ui,
-                    "Memory usage",
+                    "CPU utilization",
                     &self.history,
-                    |m| m.memory as f64,
+                    |m| m.cpu as f64,
                     100.0,
                     "%",
                 );
-                ui.end_row();
-                let disk_max = self
-                    .history
-                    .iter()
-                    .map(|m| m.disk_bytes_per_second)
-                    .fold(0.0_f64, f64::max)
-                    .max(1.0);
+                ui.horizontal(|ui| {
+                    metric_card(
+                        ui,
+                        "Utilization",
+                        format!("{:.1}%", self.snapshot.metrics.cpu),
+                    );
+                    metric_card(
+                        ui,
+                        "Current speed",
+                        format!("{:.2} GHz", self.snapshot.cpu_frequency_mhz as f64 / 1000.0),
+                    );
+                    metric_card(
+                        ui,
+                        "Logical processors",
+                        self.snapshot.logical_processors.to_string(),
+                    );
+                });
+                ui.add_space(12.0);
+                ui.label("Logical processor utilization");
+                egui::Grid::new("cpu_core_graphs")
+                    .num_columns(4)
+                    .spacing([8.0, 8.0])
+                    .show(ui, |ui| {
+                        for (index, cpu) in self.snapshot_cpu_cores().enumerate() {
+                            small_cpu_graph(ui, &self.history, index, cpu);
+                            if (index + 1) % 4 == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            }
+            Component::Memory => {
                 graph(
                     ui,
-                    "Disk activity",
+                    "Memory utilization",
                     &self.history,
-                    |m| m.disk_bytes_per_second,
-                    disk_max,
-                    "B/s",
+                    |metrics| metrics.memory as f64,
+                    100.0,
+                    "%",
                 );
-                let network_max = self
-                    .history
+                ui.horizontal(|ui| {
+                    metric_card(ui, "In use", format_bytes(self.snapshot.used_memory));
+                    metric_card(
+                        ui,
+                        "Available",
+                        format_bytes(self.snapshot.available_memory),
+                    );
+                    metric_card(ui, "Total", format_bytes(self.snapshot.total_memory));
+                    metric_card(
+                        ui,
+                        "Swap in use",
+                        format!(
+                            "{} / {}",
+                            format_bytes(self.snapshot.used_swap),
+                            format_bytes(self.snapshot.total_swap)
+                        ),
+                    );
+                });
+            }
+            Component::Disk(mount_point) => {
+                if let Some(disk) = self
+                    .snapshot
+                    .disks
                     .iter()
-                    .map(|m| m.network_bytes_per_second)
-                    .fold(0.0_f64, f64::max)
-                    .max(1.0);
-                graph(
-                    ui,
-                    "Network throughput",
-                    &self.history,
-                    |m| m.network_bytes_per_second,
-                    network_max,
-                    "B/s",
-                );
-                ui.end_row();
-            });
+                    .find(|disk| &disk.mount_point == mount_point)
+                {
+                    ui.label(format!(
+                        "{}  |  {}  |  {}  |  {}",
+                        disk.name,
+                        disk.file_system,
+                        disk.kind,
+                        if disk.removable { "Removable" } else { "Fixed" }
+                    ));
+                    if let Some(physical_disk) = self.physical_disks.iter().find(|physical| {
+                        disk.mount_point
+                            .chars()
+                            .next()
+                            .map(|letter| physical.name.eq_ignore_ascii_case(&format!("{letter}:")))
+                            .unwrap_or(false)
+                    }) {
+                        ui.label(format!(
+                            "Physical drive: {} ({})",
+                            physical_disk.detail, physical_disk.status
+                        ));
+                    }
+                    ui.add_space(8.0);
+                    let disk_max = self
+                        .history
+                        .iter()
+                        .map(|metrics| metrics.disk_bytes_per_second)
+                        .fold(0.0_f64, f64::max)
+                        .max(1.0);
+                    graph(
+                        ui,
+                        "Total system disk I/O throughput",
+                        &self.history,
+                        |metrics| metrics.disk_bytes_per_second,
+                        disk_max,
+                        "B/s",
+                    );
+                    ui.horizontal(|ui| {
+                        metric_card(
+                            ui,
+                            "Used",
+                            format_bytes(disk.total_space.saturating_sub(disk.available_space)),
+                        );
+                        metric_card(ui, "Available", format_bytes(disk.available_space));
+                        metric_card(ui, "Capacity", format_bytes(disk.total_space));
+                    });
+                } else {
+                    ui.label("Disk details are being collected.");
+                }
+            }
+            Component::Network(adapter) => {
+                if let Some(network) = self
+                    .snapshot
+                    .networks
+                    .iter()
+                    .find(|network| &network.name == adapter)
+                {
+                    ui.label(format!("Adapter: {}", network.name));
+                    let network_max = self
+                        .history
+                        .iter()
+                        .map(|metrics| metrics.network_bytes_per_second)
+                        .fold(0.0_f64, f64::max)
+                        .max(1.0);
+                    graph(
+                        ui,
+                        "Total network throughput",
+                        &self.history,
+                        |metrics| metrics.network_bytes_per_second,
+                        network_max,
+                        "B/s",
+                    );
+                    ui.horizontal(|ui| {
+                        metric_card(ui, "Receive rate", format_rate(network.received_per_second));
+                        metric_card(ui, "Send rate", format_rate(network.transmitted_per_second));
+                    });
+                } else {
+                    ui.label("Network adapter details are being collected.");
+                }
+            }
+            Component::Gpu(name) => {
+                if self.gpu_names.is_empty() && self.gpu_detection_complete {
+                    ui.label("Windows did not return a graphics-adapter name.");
+                } else {
+                    ui.label(format!("Display adapter: {name}"));
+                    ui.add_space(8.0);
+                    ui.label("GPU utilization counters are not provided by sysinfo 0.30.");
+                    ui.label("Model name is collected from Windows device information.");
+                }
+            }
+        }
     }
 
     fn show_processes(&mut self, ui: &mut egui::Ui) {
@@ -290,14 +530,15 @@ impl TaskManagerApp {
         });
         ui.add_space(8.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             process_header(ui);
             ui.separator();
             let needle = self.search.to_lowercase();
-            for process in self.snapshot.processes.iter().filter(|process| {
+            for process in self.processes.iter().filter(|process| {
                 needle.is_empty()
                     || process.name.to_lowercase().contains(&needle)
                     || process.pid.to_string().contains(&needle)
+                    || process.executable.to_lowercase().contains(&needle)
             }) {
                 ui.horizontal(|ui| {
                     ui.add_sized(
@@ -312,6 +553,14 @@ impl TaskManagerApp {
                     ui.add_sized(
                         [120.0, 22.0],
                         egui::Label::new(format_bytes(process.memory)),
+                    );
+                    ui.add_sized(
+                        [100.0, 22.0],
+                        egui::Label::new(&process.status).truncate(true),
+                    );
+                    ui.add_sized(
+                        [240.0, 22.0],
+                        egui::Label::new(&process.executable).truncate(true),
                     );
                     let is_self = process.pid == std::process::id();
                     if ui
@@ -356,7 +605,7 @@ impl TaskManagerApp {
             );
         });
         ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             for row in rows {
                 ui.horizontal(|ui| {
                     ui.add_sized([220.0, 22.0], egui::Label::new(&row.name).truncate(true));
@@ -390,6 +639,14 @@ fn process_header(ui: &mut egui::Ui) {
             [120.0, 22.0],
             egui::Label::new(egui::RichText::new("Memory").strong()),
         );
+        ui.add_sized(
+            [100.0, 22.0],
+            egui::Label::new(egui::RichText::new("Status").strong()),
+        );
+        ui.add_sized(
+            [240.0, 22.0],
+            egui::Label::new(egui::RichText::new("Executable").strong()),
+        );
         ui.add_sized([74.0, 22.0], egui::Label::new(""));
     });
 }
@@ -399,6 +656,46 @@ fn metric_card(ui: &mut egui::Ui, title: &str, value: String) {
         ui.set_min_width((ui.available_width() / 4.0).max(120.0));
         ui.label(title);
         ui.heading(value);
+    });
+}
+
+fn small_cpu_graph(
+    ui: &mut egui::Ui,
+    history: &VecDeque<Metrics>,
+    core_index: usize,
+    current: f32,
+) {
+    ui.vertical(|ui| {
+        ui.label(format!("CPU {core_index}  {current:.0}%"));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 62.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+        let graph_rect = rect.shrink(4.0);
+        painter.line_segment(
+            [
+                egui::pos2(graph_rect.left(), graph_rect.center().y),
+                egui::pos2(graph_rect.right(), graph_rect.center().y),
+            ],
+            egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        );
+        if history.len() > 1 {
+            let points: Vec<_> = history
+                .iter()
+                .enumerate()
+                .filter_map(|(sample_index, metrics)| {
+                    let usage = *metrics.cpu_cores.get(core_index)?;
+                    let x = graph_rect.left()
+                        + graph_rect.width() * sample_index as f32 / (HISTORY_LIMIT - 1) as f32;
+                    let y =
+                        graph_rect.bottom() - graph_rect.height() * usage.clamp(0.0, 100.0) / 100.0;
+                    Some(egui::pos2(x, y))
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(77, 190, 225)),
+            ));
+        }
     });
 }
 
@@ -473,26 +770,103 @@ fn format_rate(bytes_per_second: f64) -> String {
     format!("{}/s", format_bytes(bytes_per_second.max(0.0) as u64))
 }
 
+fn nonempty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if value.trim().is_empty() {
+        fallback
+    } else {
+        value
+    }
+}
+
 fn collect_system(sender: Sender<WorkerMessage>, commands: Receiver<WorkerCommand>) {
     let mut system = System::new();
     system.refresh_cpu();
     system.refresh_memory();
-    system.refresh_processes();
+    let total_memory = system.total_memory();
+    let available_memory = system.available_memory();
+    let used_memory = total_memory.saturating_sub(available_memory);
+    let initial_snapshot = Snapshot {
+        metrics: Metrics {
+            cpu: system.global_cpu_info().cpu_usage(),
+            cpu_cores: system.cpus().iter().map(|cpu| cpu.cpu_usage()).collect(),
+            memory: if total_memory == 0 {
+                0.0
+            } else {
+                (used_memory as f64 / total_memory as f64 * 100.0) as f32
+            },
+            ..Metrics::default()
+        },
+        total_memory,
+        used_memory,
+        available_memory,
+        total_swap: system.total_swap(),
+        used_swap: system.used_swap(),
+        cpu_name: system
+            .cpus()
+            .first()
+            .map(|cpu| cpu.brand().trim().to_owned())
+            .unwrap_or_default(),
+        cpu_frequency_mhz: system.cpus().first().map_or(0, |cpu| cpu.frequency()),
+        logical_processors: system.cpus().len(),
+        ..Snapshot::default()
+    };
+    if sender
+        .send(WorkerMessage::Snapshot(initial_snapshot))
+        .is_err()
+    {
+        return;
+    }
+    system.refresh_processes_specifics(process_refresh_kind());
+    if sender
+        .send(WorkerMessage::Processes(collect_process_rows(&system)))
+        .is_err()
+    {
+        return;
+    }
     let mut disks = Disks::new_with_refreshed_list();
     let mut networks = Networks::new_with_refreshed_list();
     let mut previous_network_bytes = network_total(&networks);
+    let mut previous_networks = network_counters(&networks);
     let mut previous_sample = std::time::Instant::now();
     let mut previous_disk_refresh = std::time::Instant::now();
+    let mut previous_process_refresh = std::time::Instant::now();
+    let mut previous_cpu_info_refresh = std::time::Instant::now();
+    let mut disk_bytes_per_second = 0.0;
+    let mut next_refresh = std::time::Instant::now();
 
     loop {
         if previous_disk_refresh.elapsed() >= Duration::from_secs(5) {
             disks.refresh();
             previous_disk_refresh = std::time::Instant::now();
         }
-        system.refresh_cpu();
+        if previous_cpu_info_refresh.elapsed() >= Duration::from_secs(5) {
+            system.refresh_cpu();
+            previous_cpu_info_refresh = std::time::Instant::now();
+        } else {
+            system.refresh_cpu_usage();
+        }
         system.refresh_memory();
-        system.refresh_processes();
         networks.refresh();
+        let process_elapsed = previous_process_refresh.elapsed().as_secs_f64().max(0.001);
+        if process_elapsed >= PROCESS_REFRESH_INTERVAL.as_secs_f64() {
+            system.refresh_processes_specifics(process_refresh_kind());
+            let disk_bytes = system
+                .processes()
+                .values()
+                .map(|process| {
+                    let usage = process.disk_usage();
+                    usage.read_bytes.saturating_add(usage.written_bytes)
+                })
+                .sum::<u64>();
+            disk_bytes_per_second = disk_bytes as f64 / process_elapsed;
+            previous_process_refresh = std::time::Instant::now();
+            if sender
+                .send(WorkerMessage::Processes(collect_process_rows(&system)))
+                .is_err()
+            {
+                break;
+            }
+        }
 
         let current_network_bytes = network_total(&networks);
         let elapsed = previous_sample.elapsed().as_secs_f64().max(0.001);
@@ -500,56 +874,74 @@ fn collect_system(sender: Sender<WorkerMessage>, commands: Receiver<WorkerComman
             current_network_bytes.saturating_sub(previous_network_bytes) as f64 / elapsed;
         previous_network_bytes = current_network_bytes;
         previous_sample = std::time::Instant::now();
+        let current_networks = network_counters(&networks);
+        let network_details = current_networks
+            .iter()
+            .map(|(name, (received, transmitted))| {
+                let (old_received, old_transmitted) =
+                    previous_networks.get(name).copied().unwrap_or_default();
+                NetworkInfo {
+                    name: name.clone(),
+                    received_per_second: received.saturating_sub(old_received) as f64 / elapsed,
+                    transmitted_per_second: transmitted.saturating_sub(old_transmitted) as f64
+                        / elapsed,
+                }
+            })
+            .collect();
+        previous_networks = current_networks;
 
-        let total_disk = disks.iter().map(|disk| disk.total_space()).sum::<u64>();
-        let available_disk = disks.iter().map(|disk| disk.available_space()).sum::<u64>();
-        let disk_usage = if total_disk == 0 {
-            0.0
-        } else {
-            ((total_disk.saturating_sub(available_disk)) as f64 / total_disk as f64 * 100.0) as f32
-        };
+        let disk_details: Vec<_> = disks
+            .iter()
+            .map(|disk| DiskInfo {
+                name: disk.name().to_string_lossy().into_owned(),
+                mount_point: disk.mount_point().to_string_lossy().into_owned(),
+                file_system: disk.file_system().to_string_lossy().into_owned(),
+                kind: format!("{:?}", disk.kind()),
+                total_space: disk.total_space(),
+                available_space: disk.available_space(),
+                removable: disk.is_removable(),
+            })
+            .collect();
         let total_memory = system.total_memory();
+        let available_memory = system.available_memory();
+        let used_memory = total_memory.saturating_sub(available_memory);
         let memory_usage = if total_memory == 0 {
             0.0
         } else {
-            (system.used_memory() as f64 / total_memory as f64 * 100.0) as f32
+            (used_memory as f64 / total_memory as f64 * 100.0) as f32
         };
-        let disk_bytes = system
-            .processes()
-            .values()
-            .map(|process| {
-                let usage = process.disk_usage();
-                usage.read_bytes.saturating_add(usage.written_bytes)
-            })
-            .sum::<u64>();
-        let mut processes: Vec<_> = system
-            .processes()
-            .iter()
-            .map(|(pid, process)| ProcessInfo {
-                pid: pid.as_u32(),
-                name: process.name().to_owned(),
-                cpu: process.cpu_usage(),
-                memory: process.memory(),
-            })
-            .collect();
-        processes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let first_cpu = system.cpus().first();
+        let cpu_name = first_cpu
+            .map(|cpu| cpu.brand().trim().to_owned())
+            .unwrap_or_default();
+        let cpu_frequency_mhz = first_cpu.map_or(0, |cpu| cpu.frequency());
 
         let snapshot = Snapshot {
-            processes,
             metrics: Metrics {
                 cpu: system.global_cpu_info().cpu_usage(),
+                cpu_cores: system.cpus().iter().map(|cpu| cpu.cpu_usage()).collect(),
                 memory: memory_usage,
-                disk: disk_usage,
-                disk_bytes_per_second: disk_bytes as f64 / elapsed,
+                disk_bytes_per_second,
                 network_bytes_per_second,
             },
             total_memory,
+            used_memory,
+            available_memory,
+            total_swap: system.total_swap(),
+            used_swap: system.used_swap(),
+            cpu_name,
+            cpu_frequency_mhz,
+            logical_processors: system.cpus().len(),
+            disks: disk_details,
+            networks: network_details,
         };
         if sender.send(WorkerMessage::Snapshot(snapshot)).is_err() {
             break;
         }
 
-        match commands.recv_timeout(REFRESH_INTERVAL) {
+        next_refresh = (next_refresh.max(std::time::Instant::now())) + REFRESH_INTERVAL;
+        let delay = next_refresh.saturating_duration_since(std::time::Instant::now());
+        match commands.recv_timeout(delay) {
             Ok(command) => handle_command(command, &system, &sender),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -558,6 +950,39 @@ fn collect_system(sender: Sender<WorkerMessage>, commands: Receiver<WorkerComman
             handle_command(command, &system, &sender);
         }
     }
+}
+
+fn collect_process_rows(system: &System) -> Vec<ProcessInfo> {
+    let mut processes: Vec<_> = system
+        .processes()
+        .iter()
+        .map(|(pid, process)| ProcessInfo {
+            pid: pid.as_u32(),
+            name: process.name().to_owned(),
+            cpu: process.cpu_usage(),
+            memory: process.memory(),
+            status: process.status().to_string(),
+            executable: process
+                .exe()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        })
+        .collect();
+    processes.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    processes
+}
+
+fn process_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::new()
+        .with_cpu()
+        .with_memory()
+        .with_disk_usage()
+        .with_exe(UpdateKind::OnlyIfNotSet)
 }
 
 fn handle_command(command: WorkerCommand, system: &System, sender: &Sender<WorkerMessage>) {
@@ -584,6 +1009,18 @@ fn network_total(networks: &Networks) -> u64 {
         .sum()
 }
 
+fn network_counters(networks: &Networks) -> HashMap<String, (u64, u64)> {
+    networks
+        .iter()
+        .map(|(name, network)| {
+            (
+                name.clone(),
+                (network.total_received(), network.total_transmitted()),
+            )
+        })
+        .collect()
+}
+
 fn loading_row() -> InfoRow {
     InfoRow {
         name: "Loading...".to_owned(),
@@ -593,7 +1030,7 @@ fn loading_row() -> InfoRow {
 
 fn page_title(page: Page) -> &'static str {
     match page {
-        Page::Overview => "Performance",
+        Page::Performance => "Performance",
         Page::Processes => "Processes",
         Page::Services => "Services",
         Page::Startup => "Startup apps",
@@ -601,24 +1038,40 @@ fn page_title(page: Page) -> &'static str {
 }
 
 #[cfg(windows)]
-fn collect_windows_lists() -> (Vec<InfoRow>, Vec<InfoRow>) {
+fn collect_windows_lists() -> (Vec<InfoRow>, Vec<InfoRow>, Vec<String>, Vec<InfoRow>) {
     let services = run_powershell(
-        "Get-Service | Select-Object -First 100 | ForEach-Object { \"$($_.Name)`t$($_.DisplayName)`t$($_.Status)\" }",
+        "Get-Service | ForEach-Object { \"$($_.Name)`t$($_.DisplayName)`t$($_.Status)\" }",
     )
-    .unwrap_or_else(|error| vec![InfoRow {
-        name: "Unavailable".to_owned(),
-        detail: error.clone(),
-        status: String::new(),
-    }]);
+    .unwrap_or_else(|error| {
+        vec![InfoRow {
+            name: "Unavailable".to_owned(),
+            detail: error.clone(),
+            status: String::new(),
+        }]
+    });
     let startup_apps = run_powershell(
-        "Get-CimInstance Win32_StartupCommand | Select-Object -First 100 | ForEach-Object { \"$($_.Name)`t$($_.Location)`t$($_.Command)\" }",
+        "Get-CimInstance Win32_StartupCommand | ForEach-Object { \"$($_.Name)`t$($_.Location)`t$($_.Command)\" }",
     )
     .unwrap_or_else(|error| vec![InfoRow {
         name: "Unavailable".to_owned(),
         detail: error.clone(),
         status: String::new(),
     }]);
-    (services, startup_apps)
+    let gpu_names = run_powershell(
+        "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)`t$($_.DriverVersion)`t$($_.VideoProcessor)\" }",
+    )
+    .map(|rows| {
+        rows.into_iter()
+            .map(|row| row.name)
+            .filter(|name| !name.is_empty())
+            .collect()
+    })
+    .unwrap_or_default();
+    let physical_disks = run_powershell(
+        "Get-Partition | Where-Object DriveLetter | ForEach-Object { $drive = Get-Disk -Number $_.DiskNumber; \"$($_.DriveLetter):`t$($drive.FriendlyName)`t$($drive.BusType)\" }",
+    )
+    .unwrap_or_default();
+    (services, startup_apps, gpu_names, physical_disks)
 }
 
 #[cfg(windows)]
@@ -651,7 +1104,7 @@ fn run_powershell(command: &str) -> Result<Vec<InfoRow>, String> {
 }
 
 #[cfg(not(windows))]
-fn collect_windows_lists() -> (Vec<InfoRow>, Vec<InfoRow>) {
+fn collect_windows_lists() -> (Vec<InfoRow>, Vec<InfoRow>, Vec<String>, Vec<InfoRow>) {
     let unavailable = |feature: &str| {
         vec![InfoRow {
             name: "Windows only".to_owned(),
@@ -659,7 +1112,12 @@ fn collect_windows_lists() -> (Vec<InfoRow>, Vec<InfoRow>) {
             status: String::new(),
         }]
     };
-    (unavailable("Services"), unavailable("Startup apps"))
+    (
+        unavailable("Services"),
+        unavailable("Startup apps"),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 fn main() -> eframe::Result<()> {
